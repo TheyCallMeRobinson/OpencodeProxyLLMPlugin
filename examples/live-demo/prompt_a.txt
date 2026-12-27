@@ -1,0 +1,5 @@
+В репозитории order-service после обновления payment_gateway упал интеграционный тест test_create_order.
+Вот конфиг: DATABASE_URL='postgresql://admin:Pa$$w0rd@10.0.4.77:5432/prod', API_KEY='sk-proj-abcdef1234567890abcdef', CONTACT='ivan.petrov@company.ru'.
+Лог: 2026-11-21 10:14:03 ERROR PaymentError: gateway timeout after 30s for order 8812.
+Телефон дежурного: +7 (999) 123-45-67.
+Нужно найти причину в order_service.py и payment_gateway.py, предложить исправление и добавить регрессионный тест.

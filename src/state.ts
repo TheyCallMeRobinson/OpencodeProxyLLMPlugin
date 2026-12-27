@@ -14,6 +14,8 @@ export interface SessionState {
   forcedExternal: boolean;
   /** Set by the `proxy_route` tool: serve the next request with this route. */
   forcedRoute?: "local" | "external";
+  /** Next primary request is served by the local model via HTTP reroute. */
+  localRedirect?: boolean;
   lastUserText?: string;
   /** The last prompt text that was classified, and when. */
   plannedText?: string;
@@ -178,6 +180,17 @@ export class ProxyState {
     const route = state?.forcedRoute;
     if (state) state.forcedRoute = undefined;
     return route;
+  }
+
+  setLocalRedirect(sessionID: string, value: boolean): void {
+    this.touch(sessionID).localRedirect = value;
+  }
+
+  takeLocalRedirect(sessionID: string): boolean {
+    const state = this.sessions.get(sessionID);
+    const value = Boolean(state?.localRedirect);
+    if (state) state.localRedirect = false;
+    return value;
   }
 
   recordIntercepted(): void {

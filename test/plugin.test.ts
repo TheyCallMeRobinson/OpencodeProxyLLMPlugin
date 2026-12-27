@@ -78,7 +78,7 @@ test("plugin registers a local provider and the full hook set", async () => {
   assert.equal(provider.models[0].id, "qwen3:4b-instruct-2507-q4_K_M");
   assert.equal(provider.models[0].capabilities.tools, false);
 
-  for (const name of ["prompt", "experimental.model.resolve", "context", "http.request"]) {
+  for (const name of ["prompt", "experimental.model.resolve", "context", "http.request", "title", "compaction", "generate"]) {
     assert.ok(hooks.has(name), `hook ${name} registered`);
   }
   assert.deepEqual(tools.map((t) => t.name).sort(), ["redact", "route", "status"]);
@@ -156,6 +156,55 @@ test("raw JSON body guard redacts a last-chance leak", async () => {
   const sent = await event.request.text();
   assert.ok(!sent.includes("hunter2secret"));
   assert.ok(!sent.includes("a@b.ru"));
+  assert.match(sent, /<SECRET>/);
+
+  await cleanup?.();
+});
+
+test("auxiliary title requests are redacted before leaving", async () => {
+  const { ctx, hooks } = mockContext({ mode: "redact" });
+  const cleanup = await plugin.setup(ctx);
+
+  const title = hooks.get("title")!;
+  const event: any = {
+    sessionID: "s1",
+    model: { providerID: "anthropic", id: "claude-sonnet-5" },
+    kind: "title",
+    system: [{ type: "text", text: "You name conversations." }],
+    messages: [{ role: "user", content: [{ type: "text", text: `Title this: ${LONG}` }] }],
+    options: {},
+  };
+  await title(event);
+
+  const sent = event.messages[0].content[0].text as string;
+  for (const secret of ["hunter2secret", "ivan.petrov@company.ru", "10.0.4.77", "sk-proj"]) {
+    assert.ok(!sent.includes(secret), `title request leaked: ${secret}`);
+  }
+  assert.match(sent, /<SECRET>/);
+
+  await cleanup?.();
+});
+
+test("http body guard covers non-primary request kinds", async () => {
+  const { ctx, hooks } = mockContext({ mode: "redact" });
+  const cleanup = await plugin.setup(ctx);
+
+  const httpRequest = hooks.get("http.request")!;
+  const event: any = {
+    sessionID: "s1",
+    agent: "build",
+    kind: "title",
+    model: { providerID: "anthropic", id: "claude-sonnet-5" },
+    request: new Request("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ messages: [{ role: "user", content: "token sk-proj-abcdef1234567890abcdef" }] }),
+    }),
+  };
+  await httpRequest(event);
+
+  const sent = await event.request.text();
+  assert.ok(!sent.includes("sk-proj"));
   assert.match(sent, /<SECRET>/);
 
   await cleanup?.();

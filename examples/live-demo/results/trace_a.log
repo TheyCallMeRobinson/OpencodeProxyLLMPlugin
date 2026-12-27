@@ -1,0 +1,12 @@
+2026-12-27T14:02:11.871Z info setup start
+2026-12-27T14:02:11.871Z info provider "local-proxy" exposes model "qwen3:4b-instruct-2507-q4_K_M"
+2026-12-27T14:02:11.871Z info provider stage done
+2026-12-27T14:02:11.872Z info hooks registered
+2026-12-27T14:02:11.872Z info tools registered: true
+2026-12-27T14:02:11.872Z info ready: mode=balanced model=qwen3:4b-instruct-2507-q4_K_M endpoint=http://127.0.0.1:11434 redact=true localAnswers=true
+2026-12-27T14:02:12.730Z debug redacted secret=1, credential_url=1, email=1, ipv4=1, phone=1
+2026-12-27T14:02:12.739Z debug serving title generation locally
+2026-12-27T14:02:16.061Z debug local call ok in 3327 ms (245 chars)
+2026-12-27T14:02:16.062Z debug plan route=external action=pass conf=0.99 src=model (Requires code analysis and test creation)
+2026-12-27T14:02:16.074Z debug redacted secret=1, credential_url=1, email=1, ipv4=1, phone=1
+2026-12-27T14:02:16.081Z debug http body guard redacted credential_url=1, secret=1

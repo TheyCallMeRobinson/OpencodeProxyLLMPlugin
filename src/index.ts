@@ -19,6 +19,7 @@ import { resolveConfig, shouldIntercept, type ProxyConfig } from "./config.ts";
 import { LocalModel } from "./local.ts";
 import { decide, enrichAnswer, estimateTokens, type Plan } from "./policy.ts";
 import { describeHits, redact, redactJson } from "./redact.ts";
+import { buildLocalBody, localChatEndpoint } from "./reroute.ts";
 import { ProxyState } from "./state.ts";
 
 type Level = "info" | "debug" | "warn";
@@ -174,12 +175,50 @@ export default Plugin.define({
     log("info", "provider stage done");
 
     // ---------------------------------------------------------------------
+    // Shared deterministic redaction for any outgoing request shape
+    // (context, title, compaction, generate).
+    // ---------------------------------------------------------------------
+    const redactRequest = (event: any): void => {
+      if (!config.redactSecrets) return;
+      const hits: Record<string, number> = {};
+      const redactText = (text: string): string => {
+        const result = redact(text);
+        if (result.total) {
+          for (const [k, v] of Object.entries(result.hits)) hits[k] = (hits[k] ?? 0) + (v ?? 0);
+        }
+        return result.text;
+      };
+
+      if (Array.isArray(event.system)) {
+        event.system = event.system.map((part: any) =>
+          typeof part?.text === "string" ? { ...part, text: redactText(part.text) } : part);
+      }
+      if (Array.isArray(event.messages)) {
+        event.messages = event.messages.map((message: any) => {
+          const content = Array.isArray(message?.content)
+            ? message.content.map((part: any) =>
+                part && part.type === "text" && typeof part.text === "string"
+                  ? { ...part, text: redactText(part.text) }
+                  : part)
+            : message?.content;
+          return content === message?.content ? message : { ...message, content };
+        });
+      }
+
+      if (Object.keys(hits).length) {
+        state.recordSecrets(hits);
+        log("debug", `redacted ${describeHits(hits)}`);
+      }
+    };
+
+    // ---------------------------------------------------------------------
     // Hook 1: remember the admitted prompt.
     // ---------------------------------------------------------------------
     const promptHook = await ctx.session.hook("prompt", (event) => {
       const text = typeof event.prompt.text === "string" ? event.prompt.text : "";
       if (!text) return;
       state.setLastUserText(event.sessionID, text);
+      state.setLocalRedirect(event.sessionID, false);
     });
 
     // ---------------------------------------------------------------------
@@ -236,11 +275,12 @@ export default Plugin.define({
             `src=${plan.source} (${plan.reason})`,
         );
 
-        if (plan.route === "local" && config.answerLocally && config.registerProvider) {
-          event.model = { providerID: config.providerID as any, id: config.local.model as any };
-          state.recordLocalAnswer();
-          log("info", `serving request locally (${local.model})`);
-        }
+        // OpenCode cannot switch a request to a model of another provider via
+        // model.resolve, so local answers are performed by a transparent HTTP
+        // reroute in the http.request hook (see reroute.ts).
+        const serveLocally = plan.route === "local" && config.answerLocally && config.registerProvider;
+        state.setLocalRedirect(sessionID, serveLocally);
+        if (serveLocally) log("info", `local route selected (${local.model})`);
       } catch (error) {
         log("warn", `resolve hook failed, forwarding as-is: ${String(error)}`);
       }
@@ -269,39 +309,13 @@ export default Plugin.define({
         state.recordIntercepted();
 
         // 1) Deterministic redaction of everything that leaves the machine.
-        if (config.redactSecrets) {
-          const hits: Record<string, number> = {};
-          const redactText = (text: string): string => {
-            const result = redact(text);
-            if (result.total) {
-              for (const [k, v] of Object.entries(result.hits)) hits[k] = (hits[k] ?? 0) + (v ?? 0);
-            }
-            return result.text;
-          };
-
-          event.system = event.system.map((part) =>
-            typeof (part as any)?.text === "string" ? { ...(part as any), text: redactText((part as any).text) } : part,
-          );
-          event.messages = event.messages.map((message: any) => {
-            const content = Array.isArray(message?.content)
-              ? message.content.map((part: any) =>
-                  part && part.type === "text" && typeof part.text === "string"
-                    ? { ...part, text: redactText(part.text) }
-                    : part,
-                )
-              : message?.content;
-            return content === message?.content ? message : { ...message, content };
-          });
-
-          if (Object.keys(hits).length) {
-            state.recordSecrets(hits);
-            log("debug", `redacted ${describeHits(hits)}`);
-          }
-        }
+        redactRequest(event);
 
         // 2) Apply the plan once per user turn (tool continuations skip it).
         const plan = state.takePlan(event.sessionID as string);
         if (!plan) return;
+        // A local answer is served by the HTTP reroute; nothing to condense.
+        if (plan.route === "local") return;
 
         if (plan.action === "compress" && plan.rewrite) {
           let applied = false;
@@ -343,29 +357,87 @@ export default Plugin.define({
     });
 
     // ---------------------------------------------------------------------
+    // Hook 3b: auxiliary requests (title, compaction, transient generate).
+    // They bypass the `context` hook but carry the same user content.
+    // ---------------------------------------------------------------------
+    const registerAuxHook = async (name: "title" | "compaction" | "generate") => {
+      try {
+        return await (ctx.session.hook as any)(name, (event: any) => {
+          try {
+            if (!shouldIntercept(config, event.model.providerID, event.model.id)) return;
+            redactRequest(event);
+          } catch (error) {
+            log("warn", `${name} redaction failed: ${String(error)}`);
+          }
+        });
+      } catch (error) {
+        log("warn", `could not register ${name} hook: ${String(error)}`);
+        return undefined;
+      }
+    };
+    const auxHooks = (await Promise.all([
+      registerAuxHook("title"),
+      registerAuxHook("compaction"),
+      registerAuxHook("generate"),
+    ])).filter(Boolean);
+
+    // ---------------------------------------------------------------------
     // Hook 4: last line of defence — redact the raw JSON body.
+    // Applies to every request kind: title, compaction and transient generate
+    // calls carry the same user content as the main loop.
     // ---------------------------------------------------------------------
     const httpHook = await ctx.session.hook("http.request", async (event) => {
       try {
-        if (!config.guardHttpBody || !config.redactSecrets) return;
         if (!shouldIntercept(config, event.model.providerID, event.model.id)) return;
-        if (event.kind !== "primary") return;
 
         const request = event.request;
         if (!request || request.method === "GET" || request.method === "HEAD") return;
         const contentType = request.headers.get("content-type") ?? "";
         if (!contentType.includes("json")) return;
 
-        const body = await request.clone().text();
-        if (!body) return;
-
-        let parsed: unknown;
+        const raw = await request.clone().text();
+        if (!raw) return;
+        let parsed: any;
         try {
-          parsed = JSON.parse(body);
+          parsed = JSON.parse(raw);
         } catch {
           return;
         }
 
+        // 1) Transparent local reroute. Primary turns the classifier routed to
+        //    the local model and (optionally) title generation stay on-device.
+        const wantLocal = event.kind === "primary" && state.takeLocalRedirect(event.sessionID as string);
+        const wantLocalTitle = event.kind === "title" && config.titleLocally;
+        // `redact` mode promises pure rule-based behaviour and no local calls.
+        if (config.mode !== "redact" && (wantLocal || wantLocalTitle) && (await local.available())) {
+          const localBody = buildLocalBody(parsed, {
+            model: config.local.model,
+            systemOverride: wantLocal ? `${LOCAL_SYSTEM}\n\n${LOCAL_NOTE}` : undefined,
+          });
+          if (localBody) {
+            const headers = new Headers();
+            headers.set("content-type", "application/json");
+            headers.set("accept", request.headers.get("accept") ?? "*/*");
+            event.request = new Request(localChatEndpoint(config.local.baseURL), {
+              method: "POST",
+              headers,
+              body: JSON.stringify(localBody),
+            });
+            if (wantLocal) {
+              state.recordLocalAnswer();
+              log("info", `serving request locally (${local.model})`);
+            } else {
+              log("debug", "serving title generation locally");
+            }
+            return;
+          }
+          // Fall through to the external path if the request shape cannot be
+          // converted (tool calls, media parts, ...).
+        }
+
+        // 2) Last line of defence: redact the raw JSON body of every request
+        //    kind that actually leaves the machine.
+        if (!config.guardHttpBody || !config.redactSecrets) return;
         const { value, result } = redactJson(parsed);
         if (!result.total) return;
 
@@ -377,7 +449,7 @@ export default Plugin.define({
         });
         log("debug", `http body guard redacted ${describeHits(result.hits)}`);
       } catch (error) {
-        log("warn", `http guard skipped: ${String(error)}`);
+        log("warn", `http hook skipped: ${String(error)}`);
       }
     });
 
@@ -567,6 +639,7 @@ export default Plugin.define({
       await promptHook.dispose().catch(() => undefined);
       await resolveHook.dispose().catch(() => undefined);
       await contextHook.dispose().catch(() => undefined);
+      for (const hook of auxHooks) await (hook as any).dispose().catch(() => undefined);
       await httpHook.dispose().catch(() => undefined);
       await toolsRegistration?.dispose().catch(() => undefined);
       await commandsRegistration.dispose().catch(() => undefined);

@@ -1,0 +1,50 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "external-test/external-llm",
+  "plugins": [
+    {
+      "package": "/home/paul/Projects/OpencodeProxyLLMPlugin",
+      "options": {
+        "mode": "balanced",
+        "logLevel": "debug",
+        "minCharsForCompression": 120,
+        "answerLocally": true,
+        "localConfidence": 0.7,
+        "local": {
+          "model": "qwen3:4b-instruct-2507-q4_K_M",
+          "numCtx": 8192
+        }
+      }
+    }
+  ],
+  "providers": {
+    "external-test": {
+      "name": "External LLM (mock)",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://127.0.0.1:11435/v1",
+        "timeout": false
+      },
+      "models": {
+        "external-llm": {
+          "name": "External LLM (mock)",
+          "modelID": "external-llm",
+          "capabilities": {
+            "tools": true,
+            "input": ["text"],
+            "output": ["text"]
+          },
+          "compatibility": {
+            "maxTokensField": "max_tokens",
+            "streamUsage": true
+          },
+          "limit": {
+            "context": 32768,
+            "input": 32768,
+            "output": 4096
+          }
+        }
+      }
+    }
+  }
+}

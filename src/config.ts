@@ -49,6 +49,8 @@ export interface ProxyConfig {
   providerContextLimit: number;
   /** Let the local model serve a request itself when it is confident. */
   answerLocally: boolean;
+  /** Generate session titles with the local model instead of a paid one. */
+  titleLocally: boolean;
   /** Minimum confidence (0..1) for a local answer. */
   localConfidence: number;
   /** Do not run the local model at all on prompts shorter than this. */
@@ -86,6 +88,7 @@ const DEFAULTS: ProxyConfig = {
   providerID: "local-proxy",
   providerContextLimit: 32768,
   answerLocally: true,
+  titleLocally: true,
   localConfidence: 0.7,
   minCharsForCompression: 400,
   compressTargetRatio: 0.6,
@@ -183,6 +186,7 @@ export function resolveConfig(
     providerID: str(o.providerID, DEFAULTS.providerID),
     providerContextLimit: num(o.providerContextLimit, DEFAULTS.providerContextLimit, 2_048, 1_048_576),
     answerLocally: bool(env.PROXY_LLM_ANSWER_LOCALLY ?? o.answerLocally, DEFAULTS.answerLocally),
+    titleLocally: bool(o.titleLocally, DEFAULTS.titleLocally),
     localConfidence: num(o.localConfidence, DEFAULTS.localConfidence, 0, 1),
     minCharsForCompression: num(o.minCharsForCompression, DEFAULTS.minCharsForCompression, 0, 1_000_000),
     compressTargetRatio: num(o.compressTargetRatio, DEFAULTS.compressTargetRatio, 0.1, 1),
