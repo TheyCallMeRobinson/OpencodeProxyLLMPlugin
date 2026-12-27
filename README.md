@@ -163,6 +163,9 @@ npm run typecheck # tsc --noEmit
 
 # живой прогон против Ollama
 node scripts/live-check.ts qwen3:4b-instruct-2507-q4_K_M
+
+# полный живой прогон в OpenCode с mock «внешней» LLM (см. examples/live-demo)
+cd examples/live-demo && ./run.sh
 ```
 
 Что проверено на реальной установке:

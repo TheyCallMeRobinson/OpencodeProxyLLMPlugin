@@ -3,7 +3,7 @@
   "model": "external-test/external-llm",
   "plugins": [
     {
-      "package": "/home/paul/Projects/OpencodeProxyLLMPlugin",
+      "package": "../..",
       "options": {
         "mode": "balanced",
         "logLevel": "debug",
@@ -31,8 +31,12 @@
           "modelID": "external-llm",
           "capabilities": {
             "tools": true,
-            "input": ["text"],
-            "output": ["text"]
+            "input": [
+              "text"
+            ],
+            "output": [
+              "text"
+            ]
           },
           "compatibility": {
             "maxTokensField": "max_tokens",

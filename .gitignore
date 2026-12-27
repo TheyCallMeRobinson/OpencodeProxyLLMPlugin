@@ -2,3 +2,5 @@ node_modules/
 dist/
 *.log
 .DS_Store
+examples/live-demo/external_requests.jsonl
+examples/live-demo/trace_*.log

@@ -10,7 +10,10 @@ import os
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-LOG = "/tmp/opencode/proxy-demo-live/external_requests.jsonl"
+LOG = os.environ.get(
+    "MOCK_LOG",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "external_requests.jsonl"),
+)
 PORT = int(os.environ.get("MOCK_PORT", "11435"))
 
 
