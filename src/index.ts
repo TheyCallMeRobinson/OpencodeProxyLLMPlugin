@@ -20,6 +20,7 @@ import { LocalModel } from "./local.ts";
 import { decide, enrichAnswer, estimateTokens, type Plan } from "./policy.ts";
 import { describeHits, redact, redactJson } from "./redact.ts";
 import { buildLocalBody, localChatEndpoint } from "./reroute.ts";
+import { applySensitiveItems, detectSensitive, redactTextWithPolicy, type SensitiveItem } from "./sensitivity.ts";
 import { ProxyState } from "./state.ts";
 
 type Level = "info" | "debug" | "warn";
@@ -175,10 +176,16 @@ export default Plugin.define({
     log("info", "provider stage done");
 
     // ---------------------------------------------------------------------
-    // Shared deterministic redaction for any outgoing request shape
-    // (context, title, compaction, generate).
+    // Redaction for outgoing requests (context, title, compaction, generate).
+    //   piiDetection="rules"  — deterministic rules only;
+    //   piiDetection="hybrid" — local LLM finds semantic sensitive data,
+    //                           rules also mask known formats;
+    //   piiDetection="llm"    — local LLM decides, rules only as fallback.
     // ---------------------------------------------------------------------
-    const redactRequest = (event: any): void => {
+    const effectivePiiMode = () =>
+      config.mode === "redact" || config.mode === "off" ? "rules" : config.piiDetection;
+
+    const applyRulesToEvent = (event: any): void => {
       if (!config.redactSecrets) return;
       const hits: Record<string, number> = {};
       const redactText = (text: string): string => {
@@ -207,7 +214,101 @@ export default Plugin.define({
 
       if (Object.keys(hits).length) {
         state.recordSecrets(hits);
-        log("debug", `redacted ${describeHits(hits)}`);
+        log("debug", `redacted (rules) ${describeHits(hits)}`);
+      }
+    };
+
+    // Small cache so the same text (e.g. title + primary request) is not sent
+    // to the local sensitivity model twice within two minutes.
+    const sensitivityCache = new Map<string, { items: SensitiveItem[]; ts: number }>();
+
+    const applySensitivityToEvent = async (event: any): Promise<boolean> => {
+      if (!config.redactSecrets) return true;
+      if (!(await local.available())) return false;
+
+      const msgs: any[] = Array.isArray(event.messages) ? event.messages : [];
+      const budget = config.sensitivityMaxChars;
+      let used = 0;
+      let allOk = true;
+      let anyCall = false;
+      let totalLatency = 0;
+      const hits: Record<string, number> = {};
+
+      for (let mi = msgs.length - 1; mi >= 0 && msgs.length - mi <= config.sensitivityMessages; mi--) {
+        if (used >= budget) break;
+        const message = msgs[mi];
+        if (!message || !Array.isArray(message.content)) continue;
+        const parts = [...message.content];
+        let changed = false;
+
+        for (let pi = 0; pi < parts.length; pi++) {
+          if (used >= budget) break;
+          const part: any = parts[pi];
+          if (!part || part.type !== "text" || typeof part.text !== "string" || !part.text.trim()) continue;
+
+          const remaining = budget - used;
+          const slice = part.text.slice(0, remaining);
+          used += slice.length;
+
+          const key = `${slice.length}:${fnv1a(slice)}`;
+          let items: SensitiveItem[] | undefined;
+          const cached = sensitivityCache.get(key);
+          if (cached && Date.now() - cached.ts < 120_000) {
+            items = cached.items;
+          } else {
+            anyCall = true;
+            const res = await detectSensitive(slice, local, {
+              chunkChars: config.sensitivityChunkChars,
+              maxChunks: config.sensitivityMaxChunks,
+            });
+            totalLatency += res.latencyMs;
+            if (res.ok) {
+              items = res.items;
+              sensitivityCache.set(key, { items, ts: Date.now() });
+            } else {
+              allOk = false;
+            }
+          }
+
+          if (items && items.length) {
+            const masked = applySensitiveItems(part.text, items);
+            if (masked.total > 0) {
+              parts[pi] = { ...part, text: masked.text };
+              changed = true;
+              for (const [k, v] of Object.entries(masked.hits)) hits[k] = (hits[k] ?? 0) + (v ?? 0);
+            }
+          }
+        }
+
+        if (changed) msgs[mi] = { ...message, content: parts };
+      }
+
+      if (anyCall) state.recordLocalCall(totalLatency, !allOk);
+      if (Object.keys(hits).length) {
+        const prefixed: Record<string, number> = {};
+        for (const [k, v] of Object.entries(hits)) prefixed[`llm_${k}`] = v;
+        state.recordSecrets(prefixed);
+        log("debug", `redacted (llm) ${describeHits(hits as any)}`);
+      }
+      return allOk;
+    };
+
+    const applyRedaction = async (event: any): Promise<void> => {
+      if (!config.redactSecrets) return;
+      const piiMode = effectivePiiMode();
+      if (piiMode === "rules") {
+        applyRulesToEvent(event);
+        return;
+      }
+      const llmOk = await applySensitivityToEvent(event);
+      if (piiMode === "hybrid") {
+        applyRulesToEvent(event);
+        return;
+      }
+      // piiMode === "llm": rules only as a fallback if the local model failed
+      if (!llmOk) {
+        log("warn", "LLM sensitivity check failed → fallback to deterministic rules");
+        applyRulesToEvent(event);
       }
     };
 
@@ -308,16 +409,12 @@ export default Plugin.define({
         if (!shouldIntercept(config, providerID, modelID)) return;
         state.recordIntercepted();
 
-        // 1) Deterministic redaction of everything that leaves the machine.
-        redactRequest(event);
-
-        // 2) Apply the plan once per user turn (tool continuations skip it).
         const plan = state.takePlan(event.sessionID as string);
-        if (!plan) return;
-        // A local answer is served by the HTTP reroute; nothing to condense.
-        if (plan.route === "local") return;
+        // A local answer is served by the HTTP reroute; nothing is condensed
+        // and the data stays on the device.
+        if (plan?.route === "local") return;
 
-        if (plan.action === "compress" && plan.rewrite) {
+        if (plan && plan.action === "compress" && plan.rewrite) {
           let applied = false;
           for (let i = event.messages.length - 1; i >= 0; i--) {
             const message: any = event.messages[i];
@@ -348,9 +445,13 @@ export default Plugin.define({
             break;
           }
           if (applied) event.system.push({ type: "text", text: SYSTEM_NOTE });
-        } else {
+        } else if (plan) {
           state.recordPass();
         }
+
+        // Redaction runs AFTER compression, so a model-generated rewrite is
+        // checked by the same rules / local sensitivity model.
+        await applyRedaction(event);
       } catch (error) {
         log("warn", `context hook failed, sending original request: ${String(error)}`);
       }
@@ -362,10 +463,10 @@ export default Plugin.define({
     // ---------------------------------------------------------------------
     const registerAuxHook = async (name: "title" | "compaction" | "generate") => {
       try {
-        return await (ctx.session.hook as any)(name, (event: any) => {
+        return await (ctx.session.hook as any)(name, async (event: any) => {
           try {
             if (!shouldIntercept(config, event.model.providerID, event.model.id)) return;
-            redactRequest(event);
+            await applyRedaction(event);
           } catch (error) {
             log("warn", `${name} redaction failed: ${String(error)}`);
           }
@@ -477,6 +578,7 @@ export default Plugin.define({
               {
                 config: {
                   mode: config.mode,
+                  piiDetection: effectivePiiMode(),
                   model: config.local.model,
                   answerLocally: config.answerLocally,
                   provider: config.providerID,
@@ -525,10 +627,24 @@ export default Plugin.define({
           },
           options: { namespace: "proxy" },
           execute: async (input: any) => {
-            const result = redact(String(input?.text ?? ""));
+            const raw = String(input?.text ?? "");
+            if (!config.redactSecrets) {
+              return { content: JSON.stringify({ redacted: raw, hits: {}, total: 0 }, null, 2) };
+            }
+            const result = await redactTextWithPolicy(raw, local, {
+              mode: effectivePiiMode(),
+              chunkChars: config.sensitivityChunkChars,
+              maxChunks: config.sensitivityMaxChunks,
+            });
             return {
               content: JSON.stringify(
-                { redacted: result.text, hits: result.hits, total: result.total },
+                {
+                  redacted: result.text,
+                  hits: result.hits,
+                  total: result.total,
+                  usedLlm: result.usedLlm,
+                  usedRules: result.usedRules,
+                },
                 null,
                 2,
               ),
@@ -551,7 +667,7 @@ export default Plugin.define({
           const summary = state.summary();
           const text = [
             "### Local proxy",
-            `- mode: **${config.mode}**, local model: \`${config.local.model}\``,
+            `- mode: **${config.mode}**, pii detection: **${effectivePiiMode()}**, local model: \`${config.local.model}\``,
             `- local answers: **${summary.localAnswers}**, compressed requests: **${summary.compressed}**`,
             `- tokens before/after: ${summary.tokensBefore} → ${summary.tokensAfter} (saved ${summary.tokensSaved}, ${summary.tokensSavedPct}%)`,
             `- redactions: ${Object.entries(summary.secrets).map(([k, v]) => `${k}=${v}`).join(", ") || "none"}`,
@@ -629,7 +745,7 @@ export default Plugin.define({
 
     log(
       "info",
-      `ready: mode=${config.mode} model=${config.local.model} endpoint=${config.local.baseURL} ` +
+      `ready: mode=${config.mode} piiDetection=${effectivePiiMode()} model=${config.local.model} endpoint=${config.local.baseURL} ` +
         `redact=${config.redactSecrets} localAnswers=${config.answerLocally}`,
     );
 

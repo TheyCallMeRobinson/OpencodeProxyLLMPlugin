@@ -12,6 +12,14 @@
 
 export type ProxyMode = "off" | "redact" | "balanced" | "aggressive";
 export type LocalProtocol = "ollama" | "openai";
+/**
+ * Who decides what is sensitive:
+ *  - "rules": only deterministic regex/parser rules (v1 behaviour);
+ *  - "llm": the local model decides; rules are only a fallback when it fails;
+ *  - "hybrid": the local model finds semantic sensitive data, rules also mask
+ *    known formats (default in this branch).
+ */
+export type PiiDetection = "rules" | "llm" | "hybrid";
 
 export interface LocalModelConfig {
   /** Ollama: `http://127.0.0.1:11434`; OpenAI-compatible: `http://host:port/v1`. */
@@ -61,6 +69,16 @@ export interface ProxyConfig {
   guardHttpBody: boolean;
   /** Deterministic PII/secret redaction. */
   redactSecrets: boolean;
+  /** Who decides what counts as sensitive data (rules | llm | hybrid). */
+  piiDetection: PiiDetection;
+  /** Max characters of recent messages sent to the local sensitivity check. */
+  sensitivityMaxChars: number;
+  /** Size of one chunk for the sensitivity LLM call. */
+  sensitivityChunkChars: number;
+  /** Max chunks per request. */
+  sensitivityMaxChunks: number;
+  /** How many latest messages to scan with the local sensitivity model. */
+  sensitivityMessages: number;
   /** Remove tool schemas when a request is served by the local model. */
   stripToolsWhenLocal: boolean;
   /** Expose proxy tools to the model. */
@@ -94,6 +112,11 @@ const DEFAULTS: ProxyConfig = {
   compressTargetRatio: 0.6,
   guardHttpBody: true,
   redactSecrets: true,
+  piiDetection: "hybrid",
+  sensitivityMaxChars: 4000,
+  sensitivityChunkChars: 2500,
+  sensitivityMaxChunks: 4,
+  sensitivityMessages: 3,
   stripToolsWhenLocal: true,
   tools: true,
   logLevel: "info",
@@ -192,6 +215,15 @@ export function resolveConfig(
     compressTargetRatio: num(o.compressTargetRatio, DEFAULTS.compressTargetRatio, 0.1, 1),
     guardHttpBody: bool(o.guardHttpBody, DEFAULTS.guardHttpBody),
     redactSecrets: bool(o.redactSecrets, DEFAULTS.redactSecrets),
+    piiDetection: oneOf<PiiDetection>(
+      env.PROXY_LLM_PII_DETECTION ?? o.piiDetection,
+      ["rules", "llm", "hybrid"],
+      DEFAULTS.piiDetection,
+    ),
+    sensitivityMaxChars: num(env.PROXY_LLM_SENSITIVITY_MAX_CHARS ?? o.sensitivityMaxChars, DEFAULTS.sensitivityMaxChars, 200, 50_000),
+    sensitivityChunkChars: num(o.sensitivityChunkChars, DEFAULTS.sensitivityChunkChars, 200, 12_000),
+    sensitivityMaxChunks: num(o.sensitivityMaxChunks, DEFAULTS.sensitivityMaxChunks, 1, 32),
+    sensitivityMessages: num(o.sensitivityMessages, DEFAULTS.sensitivityMessages, 1, 20),
     stripToolsWhenLocal: bool(o.stripToolsWhenLocal, DEFAULTS.stripToolsWhenLocal),
     tools: bool(o.tools, DEFAULTS.tools),
     logLevel: oneOf(env.PROXY_LLM_LOG_LEVEL ?? o.logLevel, ["silent", "info", "debug"], DEFAULTS.logLevel),
