@@ -270,7 +270,22 @@ export function redact(input: string, options: RedactOptions = {}): RedactResult
   return { text, hits, total, changed: text !== input };
 }
 
-const SECRET_KEY = /(?:pass(?:word|wd)?|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|credential|private[_-]?key)/i;
+/**
+ * Whether a JSON key names a credential. Keys like `max_tokens`,
+ * `prompt_tokens` or `tokenizer` describe budgets/counters and must never be
+ * treated as secrets: replacing them with a string broke real provider calls
+ * (max_tokens must stay a number).
+ */
+export function isSecretKey(key: string): boolean {
+  if (!key) return false;
+  if (/^tokens?$/i.test(key) || /tokenizer/i.test(key)) return false;
+  // count/budget keys ending with token(s)
+  if (/tokens?$/i.test(key) && /(?:max|min|total|prompt|completion|input|output|cached|reasoning|context|num|limit|budget|count)/i.test(key)) {
+    return false;
+  }
+  return /(?:^|[_-])(?:pass(?:word|wd)?|pwd|secret|client[_-]?secret|api[_-]?key|apikey|access[_-]?key|(?:access|refresh|id|auth(?:orization)?)[_-]?token|db[_-]?pass(?:word)?|private[_-]?key|session[_-]?secret|credentials?|bearer)$/i.test(key)
+    || /^(?:password|passwd|pwd|secret|token|api_?key|apikey|credentials?|authorization)$/i.test(key);
+}
 
 /** Recursively redact every string in a JSON value (request/response bodies). */
 export function redactJson<T>(value: T, options: RedactOptions = {}): { value: T; result: RedactResult } {
@@ -286,7 +301,7 @@ export function redactJson<T>(value: T, options: RedactOptions = {}): { value: T
   const walk = (node: unknown, key?: string): unknown => {
     if (typeof node === "string") {
       // A secret-looking key owns its value even when the value has no shape.
-      if (key && SECRET_KEY.test(key) && node && !isPlaceholder(node)) {
+      if (key && isSecretKey(key) && node && !isPlaceholder(node)) {
         hits.secret = (hits.secret ?? 0) + 1;
         total += 1;
         return "<SECRET>";
@@ -295,11 +310,8 @@ export function redactJson<T>(value: T, options: RedactOptions = {}): { value: T
       bump(r);
       return r.text;
     }
-    if (typeof node === "number" && key && SECRET_KEY.test(key)) {
-      hits.secret = (hits.secret ?? 0) + 1;
-      total += 1;
-      return "<SECRET>";
-    }
+    // Never touch numbers/booleans: provider bodies carry typed fields
+    // (temperature, max_tokens, top_p, stream) that must keep their type.
     if (Array.isArray(node)) return node.map((item) => walk(item));
     if (node && typeof node === "object") {
       const out: Record<string, unknown> = {};

@@ -86,6 +86,40 @@ test("redactJson walks nested values", () => {
   assert.ok(result.total >= 2);
 });
 
+test("redactJson never turns numeric protocol fields into secrets", () => {
+  const body = {
+    model: "deepseek-flash",
+    stream: true,
+    max_tokens: 512,
+    max_completion_tokens: 1024,
+    prompt_tokens: 10,
+    temperature: 0.2,
+    messages: [{ role: "user", content: "hello" }],
+    tools: [{ type: "function", function: { name: "read", parameters: { type: "object" } } }],
+  };
+  const { value, result } = redactJson(body);
+  assert.equal(result.total, 0);
+  assert.deepEqual(value, body);
+  assert.equal(typeof (value as any).max_tokens, "number");
+});
+
+test("redactJson still masks credential keys but keeps token counters", () => {
+  const { value } = redactJson({
+    password: "hunter2",
+    access_token: "abc12345",
+    api_key: "xyz98765",
+    max_tokens: 512,
+    max_completion_tokens: 256,
+    input_tokens: 7,
+  });
+  assert.equal((value as any).password, "<SECRET>");
+  assert.equal((value as any).access_token, "<SECRET>");
+  assert.equal((value as any).api_key, "<SECRET>");
+  assert.equal((value as any).max_tokens, 512);
+  assert.equal((value as any).max_completion_tokens, 256);
+  assert.equal((value as any).input_tokens, 7);
+});
+
 test("describeHits is stable", () => {
   assert.equal(describeHits({ email: 2, ipv4: 1 }), "email=2, ipv4=1");
 });

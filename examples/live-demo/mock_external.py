@@ -62,6 +62,12 @@ class Handler(BaseHTTPRequestHandler):
             self._json(400, {"error": "bad json"})
             return
 
+        # Emulate real provider validation: typed parameters must keep their type.
+        bad = [k for k in ("max_tokens", "max_completion_tokens") if k in body and body[k] is not None and not isinstance(body[k], int)]
+        if bad:
+            self._json(400, {"error": {"message": f"invalid type: {bad[0]} must be an integer", "type": "invalid_request_error"}})
+            return
+
         # Log what the external provider actually received.
         texts = extract_text(body)
         with open(LOG, "a", encoding="utf-8") as f:
